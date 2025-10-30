@@ -1,0 +1,2 @@
+# Minimal requirements for running tests and optional pytest-based tests
+pytest>=7.0
