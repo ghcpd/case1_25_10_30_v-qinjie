@@ -1,0 +1,6 @@
+# Minimal requirements for running tests
+# No external packages required beyond the standard library for this simple analyzer and tests
+# Listed for clarity and future expansion
+
+# If you want to pin pytest for richer test output, uncomment below:
+# pytest>=7.0
