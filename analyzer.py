@@ -39,6 +39,10 @@ class VulnerabilityVisitor(ast.NodeVisitor):
     def __init__(self):
         self.vulns = []
         self.secrets = []
+        # Known dangerous command functions (covers direct imports like `from subprocess import run`)
+        self.dangerous_cmd_funcs = {
+            "system", "popen", "popen2", "popen3", "run", "call", "check_output", "Popen",
+        }
 
     def visit_Assign(self, node: ast.Assign):
         # check if assigned value is a string that looks like a key
@@ -59,10 +63,21 @@ class VulnerabilityVisitor(ast.NodeVisitor):
         # function names like cursor.execute, conn.execute, subprocess.run, os.system
         func = node.func
         func_name = ""
+        base_name = None
+        attr_name = None
         if isinstance(func, ast.Attribute):
-            func_name = f"{getattr(func.value,'id',getattr(func.value,'attr', ''))}.{func.attr}"
+            # e.g. subprocess.run or connection.cursor.execute
+            attr_name = func.attr
+            base = func.value
+            # try to extract a simple base name (module or attribute)
+            base_name = getattr(base, 'id', None) or getattr(base, 'attr', None)
+            if base_name:
+                func_name = f"{base_name}.{attr_name}"
+            else:
+                func_name = attr_name
         elif isinstance(func, ast.Name):
             func_name = func.id
+            attr_name = func_name
 
         # detect SQL execution patterns
         if func_name.endswith("execute") or func_name.endswith("executemany"):
@@ -89,7 +104,10 @@ class VulnerabilityVisitor(ast.NodeVisitor):
                     })
 
         # detect command injection: os.system, subprocess.run/call/Popen with concatenation/fstring
-        if func_name.endswith("system") or func_name.startswith("subprocess."):
+        # detect command execution via os.system, subprocess.run/call/Popen, or direct imports like `run()`
+        if (func_name.endswith("system") or func_name.startswith("subprocess.") or
+            (attr_name and attr_name in self.dangerous_cmd_funcs) or
+            (func_name in self.dangerous_cmd_funcs)):
             if node.args:
                 arg0 = node.args[0]
                 suspicious = False
