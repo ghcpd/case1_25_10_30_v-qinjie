@@ -39,9 +39,26 @@ class VulnerabilityVisitor(ast.NodeVisitor):
     def __init__(self):
         self.vulns = []
         self.secrets = []
+        # track variables assigned via suspicious operations (concats, f-strings, format)
+        self.suspicious_vars = {}
 
     def visit_Assign(self, node: ast.Assign):
         # check if assigned value is a string that looks like a key
+        # track variable names assigned to suspicious string operations (concats/f-strings/format) -- useful to check later
+        # e.g. query = 'x' + user_input
+        if isinstance(node.value, (ast.BinOp, ast.JoinedStr)) or (isinstance(node.value, ast.Call) and getattr(node.value.func, 'attr', '') == 'format'):
+            for target in node.targets:
+                name = getattr(target, 'id', None)
+                if name:
+                    evidence = ''
+                    if isinstance(node.value, ast.BinOp):
+                        evidence = 'string concatenation (BinOp)'
+                    elif isinstance(node.value, ast.JoinedStr):
+                        evidence = 'f-string used'
+                    elif isinstance(node.value, ast.Call) and getattr(node.value.func, 'attr', '') == 'format':
+                        evidence = 'str.format used'
+                    self.suspicious_vars[name] = {"location": f"line:{node.lineno}", "evidence": evidence}
+
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             for target in node.targets:
                 name = getattr(target, 'id', None)
@@ -80,6 +97,13 @@ class VulnerabilityVisitor(ast.NodeVisitor):
                 elif isinstance(arg0, ast.Call) and getattr(arg0.func, 'attr', '') == 'format':
                     suspicious = True
                     evidence = "str.format used in SQL"
+                elif isinstance(arg0, ast.Name):
+                    # name may be a previously constructed SQL string
+                    name = arg0.id
+                    info = self.suspicious_vars.get(name)
+                    if info:
+                        suspicious = True
+                        evidence = f"SQL assigned to variable {name}: {info.get('evidence')}"
                 # also if the SQL string contains '%s' but no params passed -> note (but may be paramized)
                 if suspicious:
                     self.vulns.append({
@@ -87,7 +111,6 @@ class VulnerabilityVisitor(ast.NodeVisitor):
                         "location": f"line:{node.lineno}",
                         "evidence": evidence
                     })
-
         # detect command injection: os.system, subprocess.run/call/Popen with concatenation/fstring
         if func_name.endswith("system") or func_name.startswith("subprocess."):
             if node.args:
@@ -103,6 +126,12 @@ class VulnerabilityVisitor(ast.NodeVisitor):
                 elif isinstance(arg0, ast.Call) and getattr(arg0.func, 'attr', '') == 'format':
                     suspicious = True
                     evidence = "format() used in command"
+                elif isinstance(arg0, ast.Name):
+                    name = arg0.id
+                    info = self.suspicious_vars.get(name)
+                    if info:
+                        suspicious = True
+                        evidence = f"command assigned to variable {name}: {info.get('evidence')}"
                 if suspicious:
                     self.vulns.append({
                         "type": "COMMAND_INJECTION",
