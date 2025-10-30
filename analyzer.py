@@ -19,13 +19,23 @@ API_KEY_PATTERNS = [
     # Common variable names containing 'secret' or 'api_key' and an assigned string value - handled via AST
 ]
 
-def mask_value(val: str, keep=6) -> str:
+# Configuration: how many chars to keep when masking secrets (left/right)
+MASK_KEEP = 4
+# Maximum number of characters to scan in any single string to avoid DoS/large memory usage
+MAX_STRING_SCAN_LEN = 10000
+
+def mask_value(val: str, keep: int = MASK_KEEP) -> str:
     if len(val) <= keep*2:
         return "*" * len(val)
     return val[:keep] + "..." + val[-keep:]
 
 def find_secrets_in_string(s: str, lineno: Optional[int]=None):
     found = []
+    if not isinstance(s, str) or not s:
+        return found
+    # Avoid scanning excessively long strings - clip to a reasonable length for analysis
+    if len(s) > MAX_STRING_SCAN_LEN:
+        s = s[:MAX_STRING_SCAN_LEN]
     for p in API_KEY_PATTERNS:
         for m in p.finditer(s):
             found.append({
@@ -34,6 +44,19 @@ def find_secrets_in_string(s: str, lineno: Optional[int]=None):
                 "value_snippet": mask_value(m.group(0))
             })
     return found
+
+def get_full_attr_name(node: ast.AST) -> str:
+    """
+    Return a dotted attribute name (e.g., 'module.sub.attr') for an AST Attribute/Name node.
+    """
+    parts = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    return ".".join(reversed(parts)) if parts else (getattr(node, 'id', '') if hasattr(node, 'id') else '')
 
 class VulnerabilityVisitor(ast.NodeVisitor):
     def __init__(self):
@@ -44,7 +67,12 @@ class VulnerabilityVisitor(ast.NodeVisitor):
         # check if assigned value is a string that looks like a key
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             for target in node.targets:
-                name = getattr(target, 'id', None)
+                if isinstance(target, ast.Name):
+                    name = target.id
+                elif isinstance(target, ast.Attribute):
+                    name = target.attr
+                else:
+                    name = None
                 if name and ('secret' in name.lower() or 'api_key' in name.lower() or 'token' in name.lower()):
                     self.secrets.append({
                         "type": "API_KEY",
@@ -58,11 +86,7 @@ class VulnerabilityVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call):
         # function names like cursor.execute, conn.execute, subprocess.run, os.system
         func = node.func
-        func_name = ""
-        if isinstance(func, ast.Attribute):
-            func_name = f"{getattr(func.value,'id',getattr(func.value,'attr', ''))}.{func.attr}"
-        elif isinstance(func, ast.Name):
-            func_name = func.id
+        func_name = get_full_attr_name(func)
 
         # detect SQL execution patterns
         if func_name.endswith("execute") or func_name.endswith("executemany"):
@@ -94,15 +118,19 @@ class VulnerabilityVisitor(ast.NodeVisitor):
                 arg0 = node.args[0]
                 suspicious = False
                 evidence = ""
-                if isinstance(arg0, ast.BinOp):
-                    suspicious = True
-                    evidence = "command string concatenation"
-                elif isinstance(arg0, ast.JoinedStr):
-                    suspicious = True
-                    evidence = "f-string in command"
-                elif isinstance(arg0, ast.Call) and getattr(arg0.func, 'attr', '') == 'format':
-                    suspicious = True
-                    evidence = "format() used in command"
+                # If the first arg is a list/tuple it's usually a safe argv-style call
+                if isinstance(arg0, (ast.List, ast.Tuple)):
+                    suspicious = False
+                else:
+                    if isinstance(arg0, ast.BinOp):
+                        suspicious = True
+                        evidence = "command string concatenation"
+                    elif isinstance(arg0, ast.JoinedStr):
+                        suspicious = True
+                        evidence = "f-string in command"
+                    elif isinstance(arg0, ast.Call) and getattr(arg0.func, 'attr', '') == 'format':
+                        suspicious = True
+                        evidence = "format() used in command"
                 if suspicious:
                     self.vulns.append({
                         "type": "COMMAND_INJECTION",
